@@ -1,36 +1,31 @@
-from types import SimpleNamespace
+import json
 
+import pandas as pd
 import pytest
 
-import pricing_providers
+from pricing.models import FundPrice
+from pricing.service import PricingService
 
 
-class FakePricingProvider:
-    name = "fake"
+@pytest.mark.parametrize("bad", [0, -1, float("inf"), float("nan")])
+def test_invalid_quote_does_not_hide_other_funds(bad):
+    def fetch(codes):
+        return {
+            c: FundPrice(c, p, "nav", None, "test") for c, p in zip(codes, [bad, 1.2])
+        }
 
-    def fetch_prices(self, fund_codes: list[str]) -> dict:
-        return {}
-
-
-def test_load_provider_maps_name_to_same_named_module(monkeypatch):
-    requested_modules = []
-
-    def fake_import_module(module_name):
-        requested_modules.append(module_name)
-        return SimpleNamespace(PROVIDER=FakePricingProvider())
-
-    monkeypatch.setattr(pricing_providers, "import_module", fake_import_module)
-
-    provider = pricing_providers.load_provider("fake")
-
-    assert requested_modules == ["providers.fake"]
-    assert provider is not None
-    assert provider.name == "fake"
+    prices = PricingService(otc_fetcher=fetch).get_fund_prices(
+        pd.Series(["000001", "000002"])
+    )
+    assert list(prices) == ["000002"]
 
 
-@pytest.mark.parametrize(
-    "provider_name", ["../eastmoney", "providers.eastmoney", "_private"]
-)
-def test_load_provider_rejects_unsafe_names(provider_name):
-    with pytest.raises(ValueError, match="public Python identifier"):
-        pricing_providers.load_provider(provider_name)
+def test_local_eastmoney_mixed_batch():
+    provider = pytest.importorskip("local_providers.eastmoney").EastmoneyProvider()
+    items = [
+        {"FCODE": str(i), "DWJZ": v}
+        for i, v in enumerate([None, "", "-", "NaN", "inf", "0", -1, False, "1.2345"])
+    ]
+    prices = provider._parse_fund_prices(json.dumps({"Data": {"KFS": items}}))
+    assert list(prices) == ["8"]
+    assert prices["8"].price_per_unit == prices["8"].nav == 1.2345

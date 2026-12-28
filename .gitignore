@@ -210,7 +210,8 @@ __marimo__/
 .DS_Store
 
 # Project-specific ignores
-data/config.json
+data/positions.csv
 data/transactions.csv
-src/providers/*.py
-!src/providers/__init__.py
+output/
+src/config.py
+src/local_providers

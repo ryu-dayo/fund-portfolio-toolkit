@@ -1,9 +1,9 @@
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = PROJECT_ROOT / "data"
-CACHE_DIR = PROJECT_ROOT / ".cache"
+BASE_DIR = Path(__file__).resolve().parents[1]
+POSITIONS_PATH = BASE_DIR / "data" / "positions.csv"
+TRANSACTIONS_PATH = BASE_DIR / "data" / "transactions.csv"
 
-CONFIG_PATH = DATA_DIR / "config.json"
-TRANSACTION_PATH = DATA_DIR / "transactions.csv"
-TRANSACTION_CACHE_PATH = CACHE_DIR / "transaction-analysis.json"
+OUTPUT_DIR = BASE_DIR / "output"
+
+TRANSACTION_POSITIONS_PATH = OUTPUT_DIR / "transaction_positions.csv"

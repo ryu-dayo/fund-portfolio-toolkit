@@ -1,13 +1,14 @@
-import json
+import sys
+from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
-import transaction_cache
-from app_paths import TRANSACTION_CACHE_PATH, TRANSACTION_PATH
-from config_loader import AppConfig, load_config
-from portfolio_snapshot import build_portfolio_positions, build_portfolio_snapshot
-from pricing_providers import FundPrice
-from transaction_analysis import TRANSACTION_SUMMARY_COLUMNS, analyze_transactions
+import main
+from pricing.models import FundPrice
+from storage import writers
+from storage.readers import read_transactions
+from transactions.analysis import TRANSACTION_SUMMARY_COLUMNS, analyze_transactions
 
 
 def sample_transactions() -> pd.DataFrame:
@@ -31,7 +32,7 @@ def sample_transactions() -> pd.DataFrame:
                 "trade_date": "2024-01-02",
                 "transaction_type": "Income",
                 "parent_strategy": "core",
-                "child_strategy": None,
+                "child_strategy": "",
             },
             {
                 "fund_code": "000001",
@@ -41,7 +42,7 @@ def sample_transactions() -> pd.DataFrame:
                 "trade_date": "2024-01-03",
                 "transaction_type": "Sell",
                 "parent_strategy": "core",
-                "child_strategy": None,
+                "child_strategy": "",
             },
             {
                 "fund_code": "000001",
@@ -51,7 +52,7 @@ def sample_transactions() -> pd.DataFrame:
                 "trade_date": "2024-01-04",
                 "transaction_type": "Income",
                 "parent_strategy": "core",
-                "child_strategy": None,
+                "child_strategy": "",
             },
             {
                 "fund_code": "000001",
@@ -64,48 +65,6 @@ def sample_transactions() -> pd.DataFrame:
                 "child_strategy": "beta",
             },
         ]
-    )
-
-
-def test_load_config_resolves_project_paths(tmp_path):
-    project_root = tmp_path / "project"
-    data_dir = project_root / "data"
-    data_dir.mkdir(parents=True)
-    config_path = data_dir / "config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "reporting": {
-                    "tracking_type": ["parent_strategy"],
-                    "placeholder": [
-                        {"fund_code": "cash"},
-                        ["bond", "fixed_income", "short_term", 100.0],
-                    ],
-                },
-                "pricing": {"provider": "fake"},
-                "export": {"path": "backup"},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    config = load_config(config_path)
-
-    assert config.tracking_keys == ("parent_strategy",)
-    assert config.placeholders == (
-        {"fund_code": "cash"},
-        ["bond", "fixed_income", "short_term", 100.0],
-    )
-    assert config.pricing_provider_name == "fake"
-    assert config.export_path == project_root / "backup"
-
-
-def test_application_data_paths_are_project_constants():
-    project_root = TRANSACTION_PATH.parents[1]
-
-    assert TRANSACTION_PATH == project_root / "data" / "transactions.csv"
-    assert TRANSACTION_CACHE_PATH == (
-        project_root / ".cache" / "transaction-analysis.json"
     )
 
 
@@ -122,108 +81,146 @@ def test_analyze_transactions_preserves_position_algorithm():
     pd.testing.assert_frame_equal(actual, expected)
 
 
-def test_cache_reuses_summary_until_transaction_content_changes(tmp_path, monkeypatch):
-    source_path = tmp_path / "transactions.csv"
-    cache_path = tmp_path / "cache" / "transaction-analysis.json"
-    transactions = sample_transactions()
-    transactions.to_csv(source_path, index=False)
+@pytest.fixture
+def ledger(tmp_path, monkeypatch):
+    tx = tmp_path / "transactions.csv"
+    manual = tmp_path / "positions.csv"
+    sample_transactions().to_csv(tx, index=False)
+    manual.write_text(
+        "fund_code,holding_units,average_cost_per_unit,parent_strategy\n510300.SH,2,4,core\n"
+    )
+    monkeypatch.setattr(main, "TRANSACTIONS_PATH", tx)
+    monkeypatch.setattr(main, "POSITIONS_PATH", manual)
+    monkeypatch.setattr(writers, "TRANSACTION_POSITIONS_PATH", tmp_path / "export.csv")
 
-    real_analyze = transaction_cache.analyze_transactions
-    calls = 0
+    def fetch(codes):
+        return {
+            c: FundPrice(c, 10, "market" if "." in c else "nav", None, "test")
+            for c in codes
+        }
 
-    def counting_analyze(frame: pd.DataFrame) -> pd.DataFrame:
-        nonlocal calls
-        calls += 1
-        return real_analyze(frame)
+    config = SimpleNamespace(
+        EXCHANGE_FETCHER=fetch, OTC_FETCHER=fetch, BACKUP_DIR=tmp_path / "backup"
+    )
+    monkeypatch.setitem(sys.modules, "config", config)
+    return config
 
-    monkeypatch.setattr(transaction_cache, "analyze_transactions", counting_analyze)
 
-    first = transaction_cache.load_transaction_summary(source_path, cache_path)
-    second = transaction_cache.load_transaction_summary(source_path, cache_path)
-    assert calls == 1
-    pd.testing.assert_frame_equal(first, second)
-
-    transactions.loc[0, "confirmed_amount"] = 120.0
-    transactions.to_csv(source_path, index=False)
-    third = transaction_cache.load_transaction_summary(source_path, cache_path)
-    assert calls == 2
+def test_valuation_and_optional_files(ledger, tmp_path):
+    result = main.load_positions()
+    assert result.market_value.tolist() == [70, 20, 20]
+    assert result.unrealized_pnl.tolist() == [15.4, 0, 12]
+    assert result.cumulative_pnl.tolist() == [39, 0, 12]
+    assert not writers.TRANSACTION_POSITIONS_PATH.exists()
+    assert not ledger.BACKUP_DIR.exists()
+    main.load_positions(backup=True, export=True)
     assert (
-        third.loc[0, "total_investment_cost"] != first.loc[0, "total_investment_cost"]
+        ledger.BACKUP_DIR / "transactions_backup.csv"
+    ).read_bytes() == main.TRANSACTIONS_PATH.read_bytes()
+    assert (
+        ledger.BACKUP_DIR / "positions_backup.csv"
+    ).read_bytes() == main.POSITIONS_PATH.read_bytes()
+    assert len(pd.read_csv(writers.TRANSACTION_POSITIONS_PATH)) == 2
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("transaction_type", "Other"),
+        ("confirmed_units", 99),
+        ("child_strategy", "wrong"),
+    ],
+)
+def test_invalid_ledger_preserves_backup(ledger, field, value):
+    main.load_positions(backup=True)
+    backup = ledger.BACKUP_DIR / "transactions_backup.csv"
+    before = backup.read_bytes()
+    data = sample_transactions()
+    data.loc[2, field] = value
+    data.to_csv(main.TRANSACTIONS_PATH, index=False)
+    with pytest.raises(ValueError):
+        main.load_positions(backup=True)
+    assert backup.read_bytes() == before
+    assert set(ledger.BACKUP_DIR.iterdir()) == {
+        backup,
+        ledger.BACKUP_DIR / "positions_backup.csv",
+    }
+
+
+def test_missing_exchange_prices_keep_otc_report(ledger, monkeypatch, capsys):
+    ledger.EXCHANGE_FETCHER = None
+    monkeypatch.setattr(sys, "argv", ["main"])
+    main.main()
+    text = capsys.readouterr().out
+    assert "90.00" in text and "510300.SH" in text
+    assert "Strategies" not in text
+
+
+def test_default_and_named_strategy(ledger, monkeypatch, capsys):
+    from portfolio.strategy import Strategy, StrategyRule
+
+    ledger.STRATEGIES = (
+        Strategy("core", rules=(StrategyRule("510300.SH", "weight", "<", 0.3, "low"),)),
+        Strategy("satellite"),
     )
+    for args, count in [
+        ([], 1),
+        (["--strategy", "core"], 1),
+        (["--strategy", "satellite"], 0),
+    ]:
+        monkeypatch.setattr(sys, "argv", ["main", *args])
+        main.main()
+        assert capsys.readouterr().out.count(" - low") == count
 
-    payload = json.loads(cache_path.read_text(encoding="utf-8"))
-    assert payload["transaction_count"] == len(transactions)
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("fund_code", " "),
+        ("trade_date", "2026-02-30"),
+        ("fee", -1),
+        ("confirmed_units", 0),
+        ("confirmed_amount", "inf"),
+    ],
+)
+def test_validation(ledger, field, value):
+    data = sample_transactions().astype({field: object})
+    data.loc[0, field] = value
+    data.to_csv(main.TRANSACTIONS_PATH, index=False)
+    with pytest.raises(ValueError, match="rows .*2"):
+        read_transactions(main.TRANSACTIONS_PATH)
 
 
-def test_positions_are_available_without_pricing_provider(tmp_path):
-    transaction_path = tmp_path / "transactions.csv"
-    cache_path = tmp_path / "cache" / "summary.json"
-    sample_transactions().to_csv(transaction_path, index=False)
-
-    positions = build_portfolio_positions(
-        transaction_path=transaction_path,
-        transaction_cache_path=cache_path,
+def test_fractional_units_survive_partial_sale_and_reinvestment(ledger):
+    data = sample_transactions().iloc[:4].copy()
+    data["confirmed_units"] = [1.004, 0, 1, 0.00001]
+    data.to_csv(main.TRANSACTIONS_PATH, index=False)
+    row = main.load_positions(export=True).iloc[0]
+    assert row.holding_units == 0.00401
+    assert row.total_investment_cost > 0
+    assert (
+        pd.read_csv(writers.TRANSACTION_POSITIONS_PATH).holding_units.iloc[0] == 0.00401
     )
-
-    assert cache_path.exists()
-    assert positions["holding_units"].tolist() == [7.0, 2.0]
-    assert positions["average_cost_per_unit"].tolist() == [8.6571, 10.0]
-    assert "market_value" not in positions
+    data.loc[2, "confirmed_units"] = 1.005
+    with pytest.raises(ValueError, match="exceeds"):
+        analyze_transactions(data)
 
 
-def test_snapshot_marks_valuation_missing_without_pricing_provider(tmp_path):
-    transaction_path = tmp_path / "transactions.csv"
-    cache_path = tmp_path / "cache" / "summary.json"
-    sample_transactions().to_csv(transaction_path, index=False)
-    config = AppConfig(
-        tracking_keys=(),
-        placeholders=(),
-        pricing_provider_name=None,
-        export_path=None,
+def test_exact_liquidation():
+    data = sample_transactions().iloc[:3].copy()
+    data["confirmed_units"] = [0.1, 0.2, 0.3]
+    row = analyze_transactions(data).iloc[0]
+    assert row.holding_units == row.total_investment_cost == 0
+
+
+def test_shrunken_positions_protect_both_backups(ledger):
+    main.POSITIONS_PATH.write_text(
+        main.POSITIONS_PATH.read_text() + "159915.SZ,25,2,satellite\n" * 3
     )
-
-    snapshot = build_portfolio_snapshot(
-        config,
-        transaction_path=transaction_path,
-        transaction_cache_path=cache_path,
-    )
-
-    assert "price_status" not in snapshot
-    assert snapshot["market_value"].isna().all()
-    assert snapshot["unrealized_pnl"].isna().all()
-
-
-def test_snapshot_uses_injected_provider_and_cached_transaction_summary(tmp_path):
-    transaction_path = tmp_path / "transactions.csv"
-    sample_transactions().to_csv(transaction_path, index=False)
-    config = AppConfig(
-        tracking_keys=("parent_strategy",),
-        placeholders=(),
-        pricing_provider_name="fake",
-        export_path=None,
-    )
-    transaction_cache_path = tmp_path / "cache" / "summary.json"
-
-    class FakePricingProvider:
-        name = "fake"
-
-        def fetch_prices(self, fund_codes: list[str]) -> dict[str, FundPrice]:
-            return {
-                code: FundPrice(
-                    fund_name=f"Fund {code}",
-                    price_per_unit=12.5,
-                )
-                for code in fund_codes
-            }
-
-    snapshot = build_portfolio_snapshot(
-        config,
-        FakePricingProvider(),
-        transaction_path=transaction_path,
-        transaction_cache_path=transaction_cache_path,
-    )
-
-    assert transaction_cache_path.exists()
-    assert snapshot["fund_name"].eq("Fund 000001").all()
-    assert snapshot["price_per_unit"].eq(12.5).all()
-    assert snapshot["market_value"].tolist() == [87.5, 25.0]
+    main.load_positions(backup=True)
+    before = {p.name: p.read_bytes() for p in ledger.BACKUP_DIR.iterdir()}
+    main.POSITIONS_PATH.write_text("fund_code,holding_units,average_cost_per_unit\n")
+    main.TRANSACTIONS_PATH.write_text(main.TRANSACTIONS_PATH.read_text() + "\n")
+    with pytest.raises(ValueError, match="positions.csv"):
+        main.load_positions(backup=True)
+    assert {p.name: p.read_bytes() for p in ledger.BACKUP_DIR.iterdir()} == before
