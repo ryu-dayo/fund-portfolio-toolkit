@@ -20,3 +20,20 @@ def test_strict_threshold_and_closed_target(units, expected):
     result = strategy.analyze(positions)
     assert result.weight.sum() == pytest.approx(1)
     assert bool(strategy.evaluate_rules(result)) is expected
+
+
+def test_report_left_aligns_mixed_names(capsys):
+    from reporting import render_amount_breakdown
+
+    render_amount_breakdown(
+        pd.DataFrame(
+            {
+                "name": ["Unclassified", "永久组合"],
+                "market_value": [30.0, 70.0],
+                "weight": [0.3, 0.7],
+            }
+        )
+    )
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("Unclassified")
+    assert lines[1].startswith("永久组合")

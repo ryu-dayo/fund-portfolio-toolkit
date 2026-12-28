@@ -4,18 +4,17 @@ import pandas as pd
 
 from portfolio.allocation import summarize_strategies
 
+_CELL_WIDTH = 12
 _DEFAULT_SEPARATOR = "-" * 30
 
 
 def render_label_value_pairs(
     pairs: list[tuple[str, float]],
-    label_width: int = 15,
-    value_width: int = 12,
     separator: str = _DEFAULT_SEPARATOR,
 ) -> None:
 
     for label, value in pairs:
-        print(f"{label:<{label_width}}{value:>{value_width}.2f}")
+        print(f"{label:<{_CELL_WIDTH}}{value:>{_CELL_WIDTH}.2f}")
     print(separator)
 
 
@@ -72,16 +71,14 @@ def render_amount_breakdown(
         print(separator)
         return
 
-    print(
-        frame[frame[amount_column] > 0].to_string(
-            index=False,
-            header=False,
-            formatters={
-                amount_column: "{:.2f}".format,
-                percentage_label: "{:.2%}".format,
-            },
+    columns = [frame.columns[0], amount_column, percentage_label]
+    rows = frame.loc[frame[amount_column] > 0, columns]
+    for label, amount, weight in rows.itertuples(index=False, name=None):
+        print(
+            f"{label!s:<{_CELL_WIDTH}}"
+            f"{amount:>{_CELL_WIDTH}.2f}"
+            f"{weight:>{_CELL_WIDTH}.2%}"
         )
-    )
     print(separator)
 
 
